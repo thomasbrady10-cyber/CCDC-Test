@@ -1,1 +1,28 @@
+# Bastion — Palo Alto PAN-OS Hardening & SDK Monitoring Suite
 
+**Bastion** is the perimeter firewall hardening, continuous monitoring, and live incident response suite for **Palo Alto Networks (PAN-OS 11.x)** firewalls in CCDC environments.
+
+Because PAN-OS runs a locked-down appliance CLI rather than a general Linux shell, Bastion splits operations cleanly across two layers:
+1. **On-Box CLI Hardening (`pa_hardening.txt`)** — Pasteable native PAN-OS `configure` commands for minute-one baseline snapshots, password rotation, management interface lockdown, NTP sync, and Splunk syslog forwarding.
+2. **Workstation SDK Controller (`pa_monitor.py`)** — Runs from the Blue Team Windows 11 Workstation (`172.17.0.x`) using Palo Alto's official `pan-os-python` XML API SDK to automate XML config backups, detect rogue firewall administrators, and deploy immediate IP/CIDR blocks.
+
+---
+
+## Architecture & Topology Reference
+
+| Component | Interface / Address | Role |
+| :--- | :--- | :--- |
+| **Palo Alto Firewall** | Management: `172.20.240.200`<br>Inside (`trust`): `172.20.240.254/24`<br>Outside (`untrust`): `172.16.0.1/24` | Perimeter firewall protecting the `172.20.240.0/24` server segment |
+| **Blue Team Workstation** | `172.17.0.0/24` (Windows 11) | Runs `pa_monitor.py` over HTTPS (`TCP 443`) to manage the firewall via XML API |
+| **Debian Splunk Server** | `172.20.240.20` | Receives Palo Alto System, Config, and User-ID syslog streams on `UDP 514` |
+| **Internal NTP Peers** | `172.20.240.100` (2022 AD)<br>`172.20.240.20` (Debian Splunk) | Primary and secondary time synchronization sources for accurate log timestamps |
+
+---
+
+## Repository Contents
+
+```text
+Bastion/
+├── pa_hardening.txt   # Native PAN-OS CLI paste script for initial triage & Splunk syslog setup
+├── pa_monitor.py      # Workstation monitoring daemon & interactive CLI (pan-os-python SDK)
+└── README.md          # Documentation and competition deployment runbook
