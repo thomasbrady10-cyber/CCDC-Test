@@ -1,0 +1,50 @@
+Run this first:
+
+configure
+set mgt-config users admin password
+commit
+
+-----------------------------------------------------------------
+
+Now run this:
+
+
+set cli scripting-mode on
+save config to pre_hardening_baseline.xml
+configure
+
+# 1. Disable insecure HTTP & Telnet on management interface (keep HTTPS + SSH only)
+set deviceconfig system service disable-http yes
+set deviceconfig system service disable-telnet yes
+set deviceconfig system service disable-https no
+set deviceconfig system service disable-ssh no
+
+# 2. Restrict Management UI/SSH access to Server Segment (172.20.240.0/24) & Blue Team Wkst (172.17.0.0/24)
+set deviceconfig system permitted-ip 172.20.240.0/24
+set deviceconfig system permitted-ip 172.17.0.0/24
+
+# 3. Sync NTP with internal 2022 AD / Debian Splunk
+set deviceconfig system ntp-servers primary-ntp-server ntp-server-address 172.20.240.100
+set deviceconfig system ntp-servers secondary-ntp-server ntp-server-address 172.20.240.20
+
+# 4. Forward Syslog (Traffic, Threat, System, Config) to Debian Splunk (172.20.240.20:514)
+set shared log-settings syslog Splunk-Syslog server Splunk-Server server 172.20.240.20
+set shared log-settings syslog Splunk-Syslog server Splunk-Server transport UDP
+set shared log-settings syslog Splunk-Syslog server Splunk-Server port 514
+set shared log-settings syslog Splunk-Syslog server Splunk-Server format BSD
+
+set shared log-settings system match-list System-To-Splunk filter "All Logs" send-syslog Splunk-Syslog
+set shared log-settings config match-list Config-To-Splunk filter "All Logs" send-syslog Splunk-Syslog
+set shared log-settings userid match-list UserID-To-Splunk filter "All Logs" send-syslog Splunk-Syslog
+
+# 5. Create RedTeam-Blacklist Address Group (populated dynamically by pa_monitor.py)
+set address RedTeam-Dummy-IOC ip-netmask 198.51.100.1/32
+set address-group RedTeam-Blacklist static RedTeam-Dummy-IOC
+
+commit
+exit
+save config to post_hardening_baseline.xml
+set cli scripting-mode off
+
+----------------------------------------------------------
+
