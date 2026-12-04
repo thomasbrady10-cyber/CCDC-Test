@@ -1,0 +1,24 @@
+# Outpost — VyOS 1.4.0 Core Router Hardening Suite
+
+**Outpost** is the outer perimeter router hardening and credential rotation suite for **VyOS 1.4.0** (VM #10). Sitting at the outermost edge of the competition topology ahead of **Bastion** (Palo Alto), **Warden** (Linux), and **Citadel** (Windows), Outpost locks down the router's control plane without disrupting transit routing or NAT for scored services.
+
+---
+
+## Architecture & Topology Reference
+
+| Interface / Peer | Address / Subnet | Role |
+| :--- | :--- | :--- |
+| **External (`eth0`)** | `172.31.20+team#.2/29` | WAN / Scoring Engine uplink |
+| **Workstation LAN (`eth1`)** | `172.17.0.1/24` | Default gateway for Windows 11 Wkst, Ubuntu Wkst, and Kali (`172.17.0.2`) |
+| **Palo Alto Transit (`eth2`)** | `172.16.0.254/24` | Point-to-point transit link to Palo Alto Outside (`172.16.0.1/24`) |
+| **Debian Splunk** | `172.20.240.20` | Receives VyOS syslog streams (`facility all level info`) |
+| **2022 AD / NTP** | `172.20.240.100` | Primary internal NTP time source |
+
+---
+
+## Repository Contents
+
+```text
+Outpost/
+├── vyos_setup.sh   # Automated vbash hardening, credential rotation & snapshot script
+└── README.md       # Documentation, verification, and rollback procedures
