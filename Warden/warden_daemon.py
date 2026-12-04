@@ -4,24 +4,25 @@
 WARDEN DAEMON — Continuous Linux Host Intrusion & Forensic Quarantine Monitor
 ================================================================================
 PURPOSE:
-    Runs continuously in the background via systemd (`warden.service`), scanning
-    every 5 seconds to detect, freeze, and package Red Team activity for CCDC
-    Incident Reports (IRs) WITHOUT destroying forensic evidence:
-      1. Reverse-Shell & C2 Process Quarantine (`SIGSTOP` + IR Bundle):
-         Instead of `SIGKILL` (which wipes `/proc/<pid>`), freezes suspicious
-         processes holding external sockets using `SIGSTOP` so they cannot
-         execute commands or beacon out, then generates a ready-to-submit
-         forensic folder in `/opt/warden/quarantine/IR_<timestamp>_pid<PID>/`
-         complete with a plain-English explanation, parent process chain,
-         command line, environment variables, and open file descriptors.
-      2. Unauthorized User & SSH Session Enforcement: Locks rogue accounts and
-         suspends/terminates unauthorized sessions.
-      3. Malicious Systemd Unit Quarantine: Stops, disables, masks, and moves
-         any unit in `blocked_services` into `/opt/warden/quarantine/`.
-      4. Crontab Tamper Reversion: Saves the tampered `/etc/crontab` into
-         quarantine as IR evidence before restoring the clean baseline.
-      5. Shell Binary Integrity Guard: Monitors SHA-256 hashes of `/bin/bash`,
-         `/bin/sh`, `/sbin/nologin`, and `/bin/false`.
+    Runs continuously under systemd (`warden.service`), scanning every 5 seconds
+    to detect, freeze, and package Red Team activity for CCDC Incident Reports
+    (IRs) WITHOUT destroying forensic evidence:
+      1. Systemd Watchdog Heartbeat (`notify_systemd`): Sends `WATCHDOG=1` to
+         systemd over `$NOTIFY_SOCKET` using stdlib `socket` (zero pip deps) so
+         systemd automatically restarts the daemon if Red Team freezes it.
+      2. Hidden Process / Bind-Mount Detector (`check_hidden_processes`):
+         Inspects `/proc/mounts` and `/proc/<pid>/task/<pid>` to catch processes
+         masked via `mount --bind /tmp /proc/<pid>`, unmasks them with
+         `umount -l`, and freezes them with `SIGSTOP`.
+      3. Reverse-Shell & C2 Process Quarantine (`quarantine_reverse_shells`):
+         Freezes suspicious shells/interpreters holding external sockets via
+         `SIGSTOP` and writes a complete IR evidence bundle into
+         `/opt/warden/quarantine/IR_<timestamp>_pid<PID>_<proc>/`.
+      4. Web Access Log Intrusion Scanner (`scan_web_logs`):
+         Byte-offset tails (`seek`) Apache (`httpd`/`apache2`) and Nginx access
+         logs for web-shell RCE and SQL injection payloads, logging the
+         attacker IP and a plain-English IR summary.
+      5. Unauthorized User, Rogue Service, Crontab & Shell Binary Guards.
 ================================================================================
 """
 
@@ -31,6 +32,7 @@ import pwd
 import time
 import shutil
 import signal
+import socket
 import hashlib
 import logging
 import sqlite3
@@ -59,8 +61,7 @@ SUSPICIOUS_SOCKET_PROCS = {
     "python", "python2", "python3", "perl", "ruby", "php", "lua",
 }
 
-# System binaries that should NEVER be moved/deleted from /bin or /usr/bin
-# (we copy them for hashing instead of moving them)
+# System interpreters left in place on disk (hashed instead of moved)
 PROTECTED_SYSTEM_PATHS = {
     "/bin/bash", "/usr/bin/bash",
     "/bin/sh", "/usr/bin/sh",
@@ -79,9 +80,32 @@ WATCHED_BINARIES = [
     "/usr/bin/false",
 ]
 
-# Track PIDs already frozen via SIGSTOP so we don't re-generate duplicate IR folders
-# every 5 seconds while the frozen process sits in quarantine
+# Common Apache (Rocky/Ubuntu) and Nginx access log paths
+WEB_ACCESS_LOGS = [
+    "/var/log/httpd/access_log",        # Rocky / RHEL Apache
+    "/var/log/httpd/ssl_access_log",    # Rocky / RHEL Apache SSL
+    "/var/log/apache2/access.log",      # Ubuntu / Debian Apache
+    "/var/log/nginx/access.log",        # Nginx
+]
+
+# High-confidence web attack signatures (URL-encoded and decoded variants)
+WEB_ATTACK_PATTERNS = [
+    (re.compile(r"(python3?|perl|ruby|php)\s+(-c|-r)\b", re.I), "Remote Code Execution via scripting interpreter"),
+    (re.compile(r"/bin/(ba|da|z|k)?sh\s+-i\b", re.I), "Interactive shell spawn attempt via HTTP"),
+    (re.compile(r"\b(nc|ncat|netcat)\s+.*(-e|-c)\b", re.I), "Netcat reverse-shell execution attempt"),
+    (re.compile(r"\bsocat\s+.*EXEC\b", re.I), "Socat command execution attempt"),
+    (re.compile(r"\b(curl|wget)\s+.*\|\s*(ba)?sh\b", re.I), "Remote payload download-and-execute (curl/wget | sh)"),
+    (re.compile(r"\bUNION\s+(ALL\s+)?SELECT\b", re.I), "SQL Injection (UNION SELECT) probing"),
+    (re.compile(r"\b(xp_cmdshell|sp_executesql|INTO\s+OUTFILE)\b", re.I), "Database command/file write SQLi attempt"),
+    (re.compile(r"\bDROP\s+(TABLE|DATABASE)\b", re.I), "Destructive SQL Injection (DROP) attempt"),
+    (re.compile(r"(\.\./){3,}(etc/passwd|etc/shadow)", re.I), "Directory traversal targeting /etc/passwd or shadow"),
+]
+
+# Stateful runtime tracking sets/dicts
 FROZEN_PIDS = set()
+ALERTED_HIDDEN_PIDS = set()
+LOG_OFFSETS = {}          # path (str) -> last read byte offset (int)
+ALERTED_WEB_HITS = set()  # deduplication cache for (attacker_ip, rule_desc)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -90,11 +114,30 @@ logging.basicConfig(
     format="%(asctime)s - %(levelname)s - [DAEMON] %(message)s",
 )
 
-# Track already-alerted hidden PIDs so we don't spam warden.log every 5 seconds
-ALERTED_HIDDEN_PIDS = set()
+
+# ------------------------------------------------------------------------------
+# SYSTEMD WATCHDOG HEARTBEAT (STDLIB ONLY)
+# ------------------------------------------------------------------------------
+def notify_systemd(state: str):
+    """
+    Send sd_notify datagrams (e.g. 'READY=1', 'WATCHDOG=1') directly over
+    $NOTIFY_SOCKET using Python's built-in socket module (no external pip deps).
+    """
+    addr = os.getenv("NOTIFY_SOCKET")
+    if not addr:
+        return
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.sendto(state.encode("utf-8"), addr)
+    except OSError:
+        pass
 
 
-
+# ------------------------------------------------------------------------------
+# FORENSIC HELPERS & POLICY LOADER
+# ------------------------------------------------------------------------------
 def sha256_file(path: str) -> str:
     """Compute SHA-256 digest of a file on disk (returns empty string if unreadable)."""
     try:
@@ -119,10 +162,7 @@ def get_policy():
 
 
 def explain_threat(proc_name: str, peer: str, cmdline: str, exe_path: str) -> str:
-    """
-    Generate a plain-English explanation of WHY Warden quarantined this process
-    so Blue Team can paste it straight into an Incident Response (IR) form.
-    """
+    """Generate a plain-English explanation for Incident Report (IR) forms."""
     p = proc_name.lower()
     reasons = []
 
@@ -190,22 +230,17 @@ def build_parent_chain(pid: int) -> str:
     return "\n  -> ".join(chain) if chain else "Unavailable"
 
 
+# ------------------------------------------------------------------------------
+# PROCESS QUARANTINE (`SIGSTOP` + IR PACKET)
+# ------------------------------------------------------------------------------
 def quarantine_process(pid: int, proc_name: str, local_addr: str, peer: str):
     """
-    1. Freeze the process immediately via `SIGSTOP` so it cannot run commands
-       or transmit data while preserving `/proc/<pid>` intact in memory.
-    2. Collect full forensic artifacts and write an IR summary into
-       `/opt/warden/quarantine/IR_<timestamp>_pid<pid>_<proc>/`.
-    3. Copy the suspicious binary (if not a core system interpreter) and compute
-       its SHA-256 hash for your Incident Report.
+    Freeze a suspicious process via `SIGSTOP` (preserving /proc/<pid>) and write
+    a full forensic Incident Report bundle under `/opt/warden/quarantine/`.
     """
-    # Freeze process execution immediately (reversible with `kill -CONT <pid>` if needed)
     try:
         os.kill(pid, signal.SIGSTOP)
-    except ProcessLookupError:
-        return
-    except PermissionError as exc:
-        logging.error(f"Failed to SIGSTOP PID {pid}: {exc}")
+    except (ProcessLookupError, PermissionError):
         return
 
     FROZEN_PIDS.add(pid)
@@ -214,15 +249,8 @@ def quarantine_process(pid: int, proc_name: str, local_addr: str, peer: str):
     ir_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(ir_dir, 0o700)
 
-    # Read /proc/<pid> metadata while the process is safely frozen
     try:
-        cmdline = (
-            Path(f"/proc/{pid}/cmdline")
-            .read_bytes()
-            .replace(b"\x00", b" ")
-            .decode(errors="ignore")
-            .strip()
-        )
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode(errors="ignore").strip()
     except OSError:
         cmdline = "<unreadable>"
 
@@ -239,14 +267,12 @@ def quarantine_process(pid: int, proc_name: str, local_addr: str, peer: str):
     parent_chain = build_parent_chain(pid)
     explanation = explain_threat(proc_name, peer, cmdline, exe_path)
 
-    # Copy executable binary to quarantine for hashing/submission (never move /bin/bash!)
     bin_sha256 = "N/A"
     copied_note = "System interpreter left in place (not moved)."
     clean_exe = exe_path.replace(" (deleted)", "")
     if clean_exe and clean_exe not in PROTECTED_SYSTEM_PATHS:
         dest_bin = ir_dir / f"quarantined_binary_{Path(clean_exe).name}"
         try:
-            # Reading from /proc/<pid>/exe works even if the file was unlinked on disk!
             shutil.copyfile(f"/proc/{pid}/exe", str(dest_bin))
             os.chmod(dest_bin, 0o600)
             bin_sha256 = sha256_file(str(dest_bin))
@@ -256,14 +282,12 @@ def quarantine_process(pid: int, proc_name: str, local_addr: str, peer: str):
     elif os.path.exists(clean_exe):
         bin_sha256 = sha256_file(clean_exe)
 
-    # Dump environment variables (/proc/<pid>/environ)
     try:
         env_raw = Path(f"/proc/{pid}/environ").read_bytes().replace(b"\x00", b"\n").decode(errors="ignore")
         (ir_dir / "environ.txt").write_text(env_raw)
     except OSError:
         pass
 
-    # Dump open file descriptors & sockets (/proc/<pid>/fd)
     fd_lines = []
     fd_dir = Path(f"/proc/{pid}/fd")
     if fd_dir.exists():
@@ -274,7 +298,7 @@ def quarantine_process(pid: int, proc_name: str, local_addr: str, peer: str):
                 pass
     (ir_dir / "open_files.txt").write_text("\n".join(fd_lines) + "\n")
 
-    # Write human-readable Incident Report summary file
+    attacker_ip = peer.rsplit(":", 1)[0] if ":" in peer else peer
     report_text = f"""================================================================================
 WARDEN AUTOMATED INCIDENT REPORT (IR) EVIDENCE PACKET
 ================================================================================
@@ -297,7 +321,7 @@ PROCESS ANCESTRY TREE (PARENT -> CHILD):
   -> {parent_chain}
 
 OPERATOR NEXT STEPS FOR INCIDENT RESPONSE:
-  1. Ban attacker IP via: sudo gatekeeper  (Option 1 -> {peer.rsplit(':', 1)[0]})
+  1. Ban attacker IP via: sudo gatekeeper  (Option 1 -> {attacker_ip})
   2. Review open_files.txt and environ.txt in this folder ({ir_dir})
   3. After submitting your Incident Report, terminate the frozen PID with:
        sudo kill -9 {pid}
@@ -314,13 +338,77 @@ OPERATOR NEXT STEPS FOR INCIDENT RESPONSE:
     )
 
 
+# ------------------------------------------------------------------------------
+# HIDDEN PROCESS / BIND-MOUNT DETECTOR (`/proc/<pid>`)
+# ------------------------------------------------------------------------------
+def check_hidden_processes():
+    """
+    Detect processes masked by Red Team bind mounts (`mount --bind /tmp /proc/<pid>`)
+    via `/proc/mounts` and `/proc/<pid>/task/<pid>` verification. Unmounts the
+    masking bind mount (`umount -l`) and freezes the exposed process (`SIGSTOP`).
+    """
+    proc_root = Path("/proc")
+    detected_pids = {}
+
+    # 1. Inspect /proc/mounts for explicit bind mounts over /proc/<pid>
+    try:
+        for line in Path("/proc/mounts").read_text(errors="ignore").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].startswith("/proc/"):
+                target_part = parts[1].split("/")[2]
+                if target_part.isdigit():
+                    pid = int(target_part)
+                    detected_pids[pid] = f"Bind mount detected over {parts[1]} (source: {parts[0]})"
+    except OSError:
+        pass
+
+    # 2. Verify /proc/<pid>/task/<pid> consistency across live PIDs
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return
+
+    for entry in entries:
+        pid_str = entry.name
+        if not pid_str.isdigit():
+            continue
+        pid = int(pid_str)
+        task_dir = entry / "task"
+        main_thread_dir = task_dir / pid_str
+
+        try:
+            if not entry.exists():
+                continue
+            if not task_dir.is_dir() or not main_thread_dir.is_dir():
+                detected_pids.setdefault(
+                    pid,
+                    f"Missing /proc/{pid}/task/{pid} — directory likely masked by a bind mount"
+                )
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+
+    # 3. Unmask, log, and quarantine any newly discovered hidden PIDs
+    for pid, reason in detected_pids.items():
+        if pid in ALERTED_HIDDEN_PIDS:
+            continue
+        ALERTED_HIDDEN_PIDS.add(pid)
+
+        logging.critical(f"HIDDEN PROCESS DETECTED | PID={pid} | {reason}")
+        subprocess.run(["umount", "-l", f"/proc/{pid}"], capture_output=True, check=False)
+
+        if pid not in FROZEN_PIDS and os.path.exists(f"/proc/{pid}"):
+            try:
+                comm = Path(f"/proc/{pid}/comm").read_text(errors="ignore").strip() or "hidden_proc"
+            except OSError:
+                comm = "hidden_proc"
+            quarantine_process(pid, comm, local_addr="N/A (bind-mounted)", peer="N/A (hidden PID)")
+
+
+# ------------------------------------------------------------------------------
+# REVERSE-SHELL SOCKET SCANNER (`ss -tnap`)
+# ------------------------------------------------------------------------------
 def quarantine_reverse_shells():
-    """
-    Inspect all ESTABLISHED TCP connections via `ss -tnap`. If a shell or
-    scripting interpreter holds a socket to an untrusted remote IP, freeze it
-    with `SIGSTOP` and capture an Incident Report packet.
-    """
-    # Prune PIDs from FROZEN_PIDS if an operator manually killed them
+    """Inspect active ESTABLISHED TCP sockets and freeze unauthorized shell/C2 PIDs."""
     for tracked_pid in list(FROZEN_PIDS):
         if not os.path.exists(f"/proc/{tracked_pid}"):
             FROZEN_PIDS.discard(tracked_pid)
@@ -347,96 +435,80 @@ def quarantine_reverse_shells():
             if proc_name.lower() in SUSPICIOUS_SOCKET_PROCS:
                 quarantine_process(pid, proc_name, local_addr, peer)
 
-def check_hidden_processes():
-    """
-    Detect processes hidden via `/proc/<pid>` bind mounts using two methods:
-      1. Direct mount table inspection (`/proc/mounts`) for any mount point
-         targeted at `/proc/<pid>`.
-      2. `/proc/<pid>/task/<pid>` consistency check (catches hidden PIDs even
-         if `/proc/mounts` itself is manipulated).
-    When detected, logs a CRITICAL alert, unmounts the masking bind mount
-    (`umount -l`) to expose `/proc/<pid>`, and freezes (`SIGSTOP`) the process
-    for Incident Report capture.
-    """
-    proc_root = Path("/proc")
-    detected_pids = {}  # pid (int) -> reason (str)
 
-    # 1. Check /proc/mounts for explicit bind mounts over /proc/<pid>
-    try:
-        for line in Path("/proc/mounts").read_text(errors="ignore").splitlines():
-            parts = line.split()
-            if len(parts) >= 2 and parts[1].startswith("/proc/"):
-                target_part = parts[1].split("/")[2]
-                if target_part.isdigit():
-                    pid = int(target_part)
-                    detected_pids[pid] = f"Bind mount detected over {parts[1]} (source: {parts[0]})"
-    except OSError:
-        pass
-
-    # 2. Check /proc/<pid>/task/<pid> consistency (your original logic, hardened)
-    try:
-        entries = list(proc_root.iterdir())
-    except OSError:
-        return
-
-    for entry in entries:
-        pid_str = entry.name
-        if not pid_str.isdigit():
-            continue
-        pid = int(pid_str)
-        task_dir = entry / "task"
-        main_thread_dir = task_dir / pid_str
-
-        try:
-            # Verify /proc/<pid> still exists (avoids false positives on exited short-lived procs)
-            if not entry.exists():
-                continue
-            # A legitimate, unmasked Linux process ALWAYS has /proc/<pid>/task/<pid>
-            if not task_dir.is_dir() or not main_thread_dir.is_dir():
-                detected_pids.setdefault(
-                    pid,
-                    f"Missing /proc/{pid}/task/{pid} — directory likely masked by a bind mount"
-                )
-        except (FileNotFoundError, ProcessLookupError, PermissionError):
-            # Process exited naturally mid-scan; ignore safely
-            continue
-
-    # 3. Unmask, alert, and quarantine any newly discovered hidden PIDs
-    for pid, reason in detected_pids.items():
-        if pid in ALERTED_HIDDEN_PIDS:
-            continue
-        ALERTED_HIDDEN_PIDS.add(pid)
-
-        logging.critical(f"HIDDEN PROCESS DETECTED | PID={pid} | {reason}")
-
-        # Lazy-unmount (/proc/<pid>) to strip the bind mount and expose real /proc/<pid> metadata
-        subprocess.run(["umount", "-l", f"/proc/{pid}"], capture_output=True, check=False)
-
-        # Freeze the newly exposed process with SIGSTOP and build an IR packet
-        if pid not in FROZEN_PIDS and os.path.exists(f"/proc/{pid}"):
+# ------------------------------------------------------------------------------
+# WEB ACCESS LOG SCANNER (BYTE-OFFSET TAILING)
+# ------------------------------------------------------------------------------
+def init_web_log_offsets():
+    """Seek to the current EOF of existing web logs on startup so old history isn't re-alerted."""
+    for log_path in WEB_ACCESS_LOGS:
+        if os.path.isfile(log_path):
             try:
-                comm = Path(f"/proc/{pid}/comm").read_text(errors="ignore").strip() or "hidden_proc"
+                LOG_OFFSETS[log_path] = os.path.getsize(log_path)
             except OSError:
-                comm = "hidden_proc"
-            quarantine_process(pid, comm, local_addr="N/A (bind-mounted)", peer="N/A (hidden PID)")
+                LOG_OFFSETS[log_path] = 0
 
 
+def scan_web_logs():
+    """
+    Incrementally read only newly appended lines from Apache/Nginx access logs
+    and alert when RCE, web-shell, or SQLi payloads are detected.
+    """
+    for log_path in WEB_ACCESS_LOGS:
+        if not os.path.isfile(log_path):
+            continue
+        try:
+            curr_size = os.path.getsize(log_path)
+            last_offset = LOG_OFFSETS.get(log_path, 0)
+
+            # Handle log rotation/truncation cleanly
+            if curr_size < last_offset:
+                last_offset = 0
+            if curr_size == last_offset:
+                continue
+
+            with open(log_path, "r", errors="ignore") as f:
+                f.seek(last_offset)
+                new_lines = f.readlines()
+                LOG_OFFSETS[log_path] = f.tell()
+
+            for line in new_lines:
+                # Decode basic URL hex escapes (%20, %2f, %3b) for cleaner regex matching
+                decoded = re.sub(
+                    r"%([0-9a-fA-F]{2})",
+                    lambda m: chr(int(m.group(1), 16)),
+                    line,
+                )
+                for pattern, description in WEB_ATTACK_PATTERNS:
+                    if pattern.search(decoded):
+                        src_ip = line.split()[0] if line.split() else "unknown"
+                        dedup_key = (src_ip, description)
+                        if dedup_key not in ALERTED_WEB_HITS:
+                            ALERTED_WEB_HITS.add(dedup_key)
+                            logging.critical(
+                                f"WEB ATTACK DETECTED | src_ip={src_ip} | reason='{description}' "
+                                f"| log={log_path} | request='{line.strip()[:250]}' "
+                                f"| ACTION: Ban IP via `sudo gatekeeper` (Option 1 -> {src_ip})"
+                            )
+                        break
+        except OSError:
+            continue
+
+
+# ------------------------------------------------------------------------------
+# USER & SERVICE POLICY ENFORCEMENT
+# ------------------------------------------------------------------------------
 def enforce_users(allowed_users, blocked_users):
-    """
-    Lock rogue UID >= 1000 or explicitly blocked users (`usermod -L -s /sbin/nologin`)
-    and freeze their active processes (`SIGSTOP`) for IR inspection.
-    """
+    """Lock rogue UID >= 1000 or explicitly blocked users and freeze their sessions."""
     for entry in pwd.getpwall():
         user = entry.pw_name
         if user in ("root", "sysadmin"):
             continue
         is_rogue = (user in blocked_users) or (entry.pw_uid >= 1000 and user not in allowed_users)
-        if is_rogue:
-            # Only act if the user isn't already locked to /sbin/nologin
-            if entry.pw_shell != "/sbin/nologin":
-                logging.warning(f"LOCKING ROGUE USER: {user} (UID={entry.pw_uid})")
-                subprocess.run(["usermod", "-L", "-s", "/sbin/nologin", user], check=False)
-                subprocess.run(["pkill", "-STOP", "-u", user], check=False)
+        if is_rogue and entry.pw_shell != "/sbin/nologin":
+            logging.warning(f"LOCKING ROGUE USER: {user} (UID={entry.pw_uid})")
+            subprocess.run(["usermod", "-L", "-s", "/sbin/nologin", user], check=False)
+            subprocess.run(["pkill", "-STOP", "-u", user], check=False)
 
 
 def enforce_services(blocked_svcs):
@@ -454,19 +526,30 @@ def enforce_services(blocked_svcs):
             subprocess.run(["systemctl", "daemon-reload"], check=False)
 
 
+# ------------------------------------------------------------------------------
+# MAIN MONITORING LOOP
+# ------------------------------------------------------------------------------
 def main():
     logging.info("Warden forensic quarantine daemon started.")
     QUARANTINE_DIR.mkdir(parents=True, exist_ok=True)
+    init_web_log_offsets()
 
     baseline_hashes = {p: sha256_file(p) for p in WATCHED_BINARIES if os.path.exists(p)}
     crontab_path = Path("/etc/crontab")
     baseline_crontab = crontab_path.read_text() if crontab_path.exists() else ""
 
+    # Tell systemd Type=notify that initialization succeeded and start watchdog timer
+    notify_systemd("READY=1")
+
     while True:
+        # Reset systemd's 15-second WatchdogSec timer on every pass
+        notify_systemd("WATCHDOG=1")
+
         try:
             allowed_users, blocked_users, blocked_svcs = get_policy()
             check_hidden_processes()
             quarantine_reverse_shells()
+            scan_web_logs()
             enforce_users(allowed_users, blocked_users)
             enforce_services(blocked_svcs)
 
