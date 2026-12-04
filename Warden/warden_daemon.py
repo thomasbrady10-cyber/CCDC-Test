@@ -6,23 +6,27 @@ WARDEN DAEMON — Continuous Linux Host Intrusion & Forensic Quarantine Monitor
 PURPOSE:
     Runs continuously under systemd (`warden.service`), scanning every 5 seconds
     to detect, freeze, and package Red Team activity for CCDC Incident Reports
-    (IRs) WITHOUT destroying forensic evidence:
+    (IRs) WITHOUT destroying forensic evidence or requiring any reboots:
       1. Systemd Watchdog Heartbeat (`notify_systemd`): Sends `WATCHDOG=1` to
          systemd over `$NOTIFY_SOCKET` using stdlib `socket` (zero pip deps) so
          systemd automatically restarts the daemon if Red Team freezes it.
-      2. Hidden Process / Bind-Mount Detector (`check_hidden_processes`):
+      2. Kernel & Rootkit Integrity Monitor (`check_kernel_integrity`):
+         Lightweight user-space ksentinel equivalent watching `/proc/sys/kernel/tainted`,
+         `/proc/modules` vs `/sys/module/` (hidden LKMs), `ftrace` function hooks,
+         and `/etc/ld.so.preload` userland rootkits — zero reboots required.
+      3. Hidden Process / Bind-Mount Detector (`check_hidden_processes`):
          Inspects `/proc/mounts` and `/proc/<pid>/task/<pid>` to catch processes
          masked via `mount --bind /tmp /proc/<pid>`, unmasks them with
          `umount -l`, and freezes them with `SIGSTOP`.
-      3. Reverse-Shell & C2 Process Quarantine (`quarantine_reverse_shells`):
+      4. Reverse-Shell & C2 Process Quarantine (`quarantine_reverse_shells`):
          Freezes suspicious shells/interpreters holding external sockets via
          `SIGSTOP` and writes a complete IR evidence bundle into
          `/opt/warden/quarantine/IR_<timestamp>_pid<PID>_<proc>/`.
-      4. Web Access Log Intrusion Scanner (`scan_web_logs`):
+      5. Web Access Log Intrusion Scanner (`scan_web_logs`):
          Byte-offset tails (`seek`) Apache (`httpd`/`apache2`) and Nginx access
          logs for web-shell RCE and SQL injection payloads, logging the
          attacker IP and a plain-English IR summary.
-      5. Unauthorized User, Rogue Service, Crontab & Shell Binary Guards.
+      6. Unauthorized User, Rogue Service, Crontab & Shell Binary Guards.
 ================================================================================
 """
 
@@ -107,6 +111,15 @@ ALERTED_HIDDEN_PIDS = set()
 LOG_OFFSETS = {}          # path (str) -> last read byte offset (int)
 ALERTED_WEB_HITS = set()  # deduplication cache for (attacker_ip, rule_desc)
 
+# Baseline kernel & rootkit telemetry state
+KERNEL_BASELINE = {
+    "tainted": None,
+    "modules": set(),
+    "ftrace_funcs": set(),
+    "ld_preload": "",
+}
+ALERTED_KERNEL_EVENTS = set()
+
 logging.basicConfig(
     level=logging.INFO,
     filename=LOG_PATH,
@@ -138,6 +151,14 @@ def notify_systemd(state: str):
 # ------------------------------------------------------------------------------
 # FORENSIC HELPERS & POLICY LOADER
 # ------------------------------------------------------------------------------
+def _read_trimmed(path: str) -> str:
+    """Safely read and strip a small sysfs/procfs/etc text file."""
+    try:
+        return Path(path).read_text(errors="ignore").strip()
+    except OSError:
+        return ""
+
+
 def sha256_file(path: str) -> str:
     """Compute SHA-256 digest of a file on disk (returns empty string if unreadable)."""
     try:
@@ -228,6 +249,96 @@ def build_parent_chain(pid: int) -> str:
         except OSError:
             break
     return "\n  -> ".join(chain) if chain else "Unavailable"
+
+
+# ------------------------------------------------------------------------------
+# KERNEL & ROOTKIT INTEGRITY MONITOR (USER-SPACE KSENTINEL EQUIVALENT)
+# ------------------------------------------------------------------------------
+def init_kernel_baseline():
+    """Capture clean kernel taint, loaded modules, ftrace hooks, and ld.so.preload on startup."""
+    KERNEL_BASELINE["tainted"] = _read_trimmed("/proc/sys/kernel/tainted")
+
+    mods_raw = _read_trimmed("/proc/modules")
+    if mods_raw:
+        KERNEL_BASELINE["modules"] = {line.split()[0] for line in mods_raw.splitlines() if line.strip()}
+
+    for ftrace_path in ("/sys/kernel/tracing/enabled_functions", "/sys/kernel/debug/tracing/enabled_functions"):
+        if os.path.exists(ftrace_path):
+            raw = _read_trimmed(ftrace_path)
+            KERNEL_BASELINE["ftrace_funcs"] = {line.split()[0] for line in raw.splitlines() if line.strip()}
+            break
+
+    KERNEL_BASELINE["ld_preload"] = _read_trimmed("/etc/ld.so.preload")
+
+
+def check_kernel_integrity():
+    """
+    Lightweight user-space rootkit detector (zero reboots, zero kernel modules):
+      1. Detects kernel taint bitmask changes (unsigned / out-of-tree LKM loaded).
+      2. Detects newly loaded kernel modules OR modules hidden from /proc/modules
+         that remain visible in /sys/module/.
+      3. Detects unauthorized ftrace kernel function hooks.
+      4. Detects userland LD_PRELOAD rootkits in /etc/ld.so.preload.
+    """
+    # 1. Check /proc/sys/kernel/tainted for unsigned/out-of-tree module insertion
+    curr_taint = _read_trimmed("/proc/sys/kernel/tainted")
+    if KERNEL_BASELINE["tainted"] is not None and curr_taint and curr_taint != KERNEL_BASELINE["tainted"]:
+        key = f"taint:{curr_taint}"
+        if key not in ALERTED_KERNEL_EVENTS:
+            ALERTED_KERNEL_EVENTS.add(key)
+            logging.critical(
+                f"KERNEL INTEGRITY ALERT | /proc/sys/kernel/tainted changed "
+                f"({KERNEL_BASELINE['tainted']} -> {curr_taint}) — possible unsigned/out-of-tree LKM rootkit loaded!"
+            )
+
+    # 2. Check /proc/modules vs baseline AND /sys/module/ vs /proc/modules (hidden LKM check)
+    mods_raw = _read_trimmed("/proc/modules")
+    if mods_raw:
+        curr_mods = {line.split()[0] for line in mods_raw.splitlines() if line.strip()}
+        for mod in curr_mods - KERNEL_BASELINE["modules"]:
+            key = f"newmod:{mod}"
+            if key not in ALERTED_KERNEL_EVENTS:
+                ALERTED_KERNEL_EVENTS.add(key)
+                logging.critical(
+                    f"NEW KERNEL MODULE LOADED | module='{mod}' appeared in /proc/modules after baseline!"
+                )
+
+        # Rootkits often unlink themselves from /proc/modules but leave /sys/module/<name> behind
+        sys_mod_dir = Path("/sys/module")
+        if sys_mod_dir.is_dir():
+            for entry in sys_mod_dir.iterdir():
+                if (entry / "initstate").exists() and entry.name not in curr_mods:
+                    key = f"hiddenmod:{entry.name}"
+                    if key not in ALERTED_KERNEL_EVENTS:
+                        ALERTED_KERNEL_EVENTS.add(key)
+                        logging.critical(
+                            f"HIDDEN LKM ROOTKIT DETECTED | module='{entry.name}' exists in /sys/module/ "
+                            f"with initstate but is unlinked from /proc/modules!"
+                        )
+
+    # 3. Check ftrace enabled_functions for unexpected kernel hooks
+    for ftrace_path in ("/sys/kernel/tracing/enabled_functions", "/sys/kernel/debug/tracing/enabled_functions"):
+        if os.path.exists(ftrace_path):
+            raw = _read_trimmed(ftrace_path)
+            curr_ftrace = {line.split()[0] for line in raw.splitlines() if line.strip()}
+            for fn in curr_ftrace - KERNEL_BASELINE["ftrace_funcs"]:
+                key = f"ftrace:{fn}"
+                if key not in ALERTED_KERNEL_EVENTS:
+                    ALERTED_KERNEL_EVENTS.add(key)
+                    logging.critical(
+                        f"KERNEL FTRACE HOOK DETECTED | function='{fn}' hooked in {ftrace_path}!"
+                    )
+            break
+
+    # 4. Check /etc/ld.so.preload for userland shared-library rootkits
+    curr_preload = _read_trimmed("/etc/ld.so.preload")
+    if curr_preload != KERNEL_BASELINE["ld_preload"]:
+        key = f"preload:{curr_preload}"
+        if key not in ALERTED_KERNEL_EVENTS:
+            ALERTED_KERNEL_EVENTS.add(key)
+            logging.critical(
+                f"USERLAND ROOTKIT ALERT | /etc/ld.so.preload modified! Current contents: '{curr_preload}'"
+            )
 
 
 # ------------------------------------------------------------------------------
@@ -473,7 +584,6 @@ def scan_web_logs():
                 LOG_OFFSETS[log_path] = f.tell()
 
             for line in new_lines:
-                # Decode basic URL hex escapes (%20, %2f, %3b) for cleaner regex matching
                 decoded = re.sub(
                     r"%([0-9a-fA-F]{2})",
                     lambda m: chr(int(m.group(1), 16)),
@@ -533,6 +643,7 @@ def main():
     logging.info("Warden forensic quarantine daemon started.")
     QUARANTINE_DIR.mkdir(parents=True, exist_ok=True)
     init_web_log_offsets()
+    init_kernel_baseline()
 
     baseline_hashes = {p: sha256_file(p) for p in WATCHED_BINARIES if os.path.exists(p)}
     crontab_path = Path("/etc/crontab")
@@ -547,6 +658,7 @@ def main():
 
         try:
             allowed_users, blocked_users, blocked_svcs = get_policy()
+            check_kernel_integrity()
             check_hidden_processes()
             quarantine_reverse_shells()
             scan_web_logs()
