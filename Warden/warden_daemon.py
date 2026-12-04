@@ -465,6 +465,7 @@ def main():
     while True:
         try:
             allowed_users, blocked_users, blocked_svcs = get_policy()
+            check_hidden_processes()
             quarantine_reverse_shells()
             enforce_users(allowed_users, blocked_users)
             enforce_services(blocked_svcs)
