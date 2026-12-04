@@ -90,6 +90,81 @@ logging.basicConfig(
     format="%(asctime)s - %(levelname)s - [DAEMON] %(message)s",
 )
 
+# Track already-alerted hidden PIDs so we don't spam warden.log every 5 seconds
+ALERTED_HIDDEN_PIDS = set()
+
+def check_hidden_processes():
+    """
+    Detect processes hidden via `/proc/<pid>` bind mounts using two methods:
+      1. Direct mount table inspection (`/proc/mounts`) for any mount point
+         targeted at `/proc/<pid>`.
+      2. `/proc/<pid>/task/<pid>` consistency check (catches hidden PIDs even
+         if `/proc/mounts` itself is manipulated).
+    When detected, logs a CRITICAL alert, unmounts the masking bind mount
+    (`umount -l`) to expose `/proc/<pid>`, and freezes (`SIGSTOP`) the process
+    for Incident Report capture.
+    """
+    proc_root = Path("/proc")
+    detected_pids = {}  # pid (int) -> reason (str)
+
+    # 1. Check /proc/mounts for explicit bind mounts over /proc/<pid>
+    try:
+        for line in Path("/proc/mounts").read_text(errors="ignore").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].startswith("/proc/"):
+                target_part = parts[1].split("/")[2]
+                if target_part.isdigit():
+                    pid = int(target_part)
+                    detected_pids[pid] = f"Bind mount detected over {parts[1]} (source: {parts[0]})"
+    except OSError:
+        pass
+
+    # 2. Check /proc/<pid>/task/<pid> consistency (your original logic, hardened)
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return
+
+    for entry in entries:
+        pid_str = entry.name
+        if not pid_str.isdigit():
+            continue
+        pid = int(pid_str)
+        task_dir = entry / "task"
+        main_thread_dir = task_dir / pid_str
+
+        try:
+            # Verify /proc/<pid> still exists (avoids false positives on exited short-lived procs)
+            if not entry.exists():
+                continue
+            # A legitimate, unmasked Linux process ALWAYS has /proc/<pid>/task/<pid>
+            if not task_dir.is_dir() or not main_thread_dir.is_dir():
+                detected_pids.setdefault(
+                    pid,
+                    f"Missing /proc/{pid}/task/{pid} — directory likely masked by a bind mount"
+                )
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            # Process exited naturally mid-scan; ignore safely
+            continue
+
+    # 3. Unmask, alert, and quarantine any newly discovered hidden PIDs
+    for pid, reason in detected_pids.items():
+        if pid in ALERTED_HIDDEN_PIDS:
+            continue
+        ALERTED_HIDDEN_PIDS.add(pid)
+
+        logging.critical(f"HIDDEN PROCESS DETECTED | PID={pid} | {reason}")
+
+        # Lazy-unmount (/proc/<pid>) to strip the bind mount and expose real /proc/<pid> metadata
+        subprocess.run(["umount", "-l", f"/proc/{pid}"], capture_output=True, check=False)
+
+        # Freeze the newly exposed process with SIGSTOP and build an IR packet
+        if pid not in FROZEN_PIDS and os.path.exists(f"/proc/{pid}"):
+            try:
+                comm = Path(f"/proc/{pid}/comm").read_text(errors="ignore").strip() or "hidden_proc"
+            except OSError:
+                comm = "hidden_proc"
+            quarantine_process(pid, comm, local_addr="N/A (bind-mounted)", peer="N/A (hidden PID)")
 
 def sha256_file(path: str) -> str:
     """Compute SHA-256 digest of a file on disk (returns empty string if unreadable)."""
